@@ -10,7 +10,8 @@
 
 **Asciify Term** is a modern, cross-platform CLI utility that renders high-resolution images and videos as ASCII art directly in your terminal.
 
-https://github.com/user-attachments/assets/dee11cd0-765b-45a7-a916-2a5c8aec0996
+<img width="943" height="491" alt="Screenshot 2026-11-30 114436" src="https://github.com/user-attachments/assets/59efab3c-96ea-42c4-836e-c6ebdbddc8d6" />
+
 
 Originally built as a creative toy, it has evolved into a powerful **DevOps utility** for verifying image assets in headless environments (SSH, Docker, WSL) where GUI viewers are unavailable. It supports local files, remote URLs, TrueColor rendering, and zero-whitespace solid pixel modes.
 
