@@ -10,6 +10,8 @@
 
 **Asciify Term** is a modern, cross-platform CLI utility that renders high-resolution images and videos as ASCII art directly in your terminal.
 
+https://github.com/user-attachments/assets/dee11cd0-765b-45a7-a916-2a5c8aec0996
+
 Originally built as a creative toy, it has evolved into a powerful **DevOps utility** for verifying image assets in headless environments (SSH, Docker, WSL) where GUI viewers are unavailable. It supports local files, remote URLs, TrueColor rendering, and zero-whitespace solid pixel modes.
 
 - **New in v0.6.0:** Added `--fill` (solid 24-bit background-colored cells) and `--fill-hd` (2× density `▀` half-block cells) with zero transparent area, plus a faster video pipeline with background decode/resize prefetching, deadline-based frame pacing, stateful Rust differential rendering, and tear-free DEC Mode 2026 synchronized output.
@@ -75,6 +77,8 @@ asciify -i my_video.mp4 --fill-hd
 # Save full-fill output as zero-whitespace HTML
 asciify -i image.jpg --fill-hd --html
 ```
+
+https://github.com/user-attachments/assets/e1eb0318-3f0e-4211-954e-0736956efa51
 
 ### 3. Saving Output
 
@@ -154,6 +158,8 @@ asciify -i my_video.mp4 --color
 asciify -i my_video.mp4 --fill
 asciify -i my_video.mp4 --fill-hd
 ```
+
+https://github.com/user-attachments/assets/c70ceeac-083a-4ff5-a281-768d2335b761
 
 *Note: Saving output to file is disabled for video sources.*
 
