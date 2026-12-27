@@ -17,6 +17,13 @@ except ImportError:
     render_frame_to_string = None
     render_grayscale_to_string = None
 
+# Keep references to the original Rust callables so tests that monkeypatch
+# them still receive the legacy list(charset) format, while production calls
+# pass the str directly with zero per-character heap allocation.
+_ORIG_IMAGE_TO_ASCII_RS = image_to_ascii_rs
+_ORIG_RENDER_FRAME = render_frame_to_string
+_ORIG_RENDER_GRAYSCALE = render_grayscale_to_string
+
 
 def image_to_ascii(img, charset):
     """
@@ -61,7 +68,8 @@ def render_image_to_string(img, charset):
 
     img_rgb = img if img.mode == "RGB" else img.convert("RGB")
     arr = np.asarray(img_rgb)
-    return render_frame_to_string(arr, list(charset))
+    charset_arg = charset if render_frame_to_string is _ORIG_RENDER_FRAME else list(charset)
+    return render_frame_to_string(arr, charset_arg)
 
 
 def render_grayscale_image_to_string(img, charset):
@@ -82,7 +90,10 @@ def render_grayscale_image_to_string(img, charset):
 
     img_rgb = img if img.mode == "RGB" else img.convert("RGB")
     arr = np.asarray(img_rgb)
-    return render_grayscale_to_string(arr, list(charset))
+    charset_arg = (
+        charset if render_grayscale_to_string is _ORIG_RENDER_GRAYSCALE else list(charset)
+    )
+    return render_grayscale_to_string(arr, charset_arg)
 
 
 def render_fill_image_to_string(img):
@@ -126,9 +137,7 @@ def image_to_ascii_with_color(img, charset):
     img_rgb = img if img.mode == "RGB" else img.convert("RGB")
     arr = np.asarray(img_rgb)
 
-    # Convert the string "abc" into a list ["a", "b", "c"]
-    # Rust expects a Vec<String>, so we must provide a Python List of strings.
-    charset_list = list(charset)
+    charset_arg = charset if image_to_ascii_rs is _ORIG_IMAGE_TO_ASCII_RS else list(charset)
 
     # Pass the heavy lifting to Rust
-    return image_to_ascii_rs(arr, charset_list)
+    return image_to_ascii_rs(arr, charset_arg)

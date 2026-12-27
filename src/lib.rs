@@ -2,6 +2,7 @@ use numpy::PyReadonlyArray3;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 use std::cell::RefCell;
+use std::io::Write;
 
 /// Precomputed decimal strings for all `u8` values (0..=255).
 /// Eliminates integer division/modulo in the ANSI formatting hot loop.
@@ -37,9 +38,10 @@ const U8_DEC: [&str; 256] = [
 /// DEC Mode 2026 synchronized output markers for tear-free atomic frame paints.
 const SYNC_START: &str = "\x1b[?2026h";
 const SYNC_END: &str = "\x1b[?2026l";
+const CURSOR_HOME: &str = "\x1b[H";
 
 /// Per-channel delta threshold for differential video rendering.
-/// Suppresses invisible ±1..4 H.264/VP9 compression jitter without visible loss.
+/// Suppresses invisible +/-1..4 H.264/VP9 compression jitter without visible loss.
 const COLOR_DIFF_THRESHOLD: u8 = 4;
 
 #[derive(Default)]
@@ -51,32 +53,68 @@ struct PrevFrameState {
 
 thread_local! {
     /// Reused on each render call on a given Python worker thread.
-    ///
-    /// The returned Python `str` is immutable and therefore still requires a
-    /// Python-side allocation, but reusing this Rust buffer avoids rebuilding
-    /// the large native `String` capacity for every video frame.
     static OUTPUT_BUFFER: RefCell<String> = RefCell::new(String::new());
 
     /// Last rendered RGB frame for frame-to-frame differential video updates.
     static PREV_FRAME_STATE: RefCell<PrevFrameState> = RefCell::new(PrevFrameState::default());
 }
 
-#[inline]
-fn validate_charset(charset: &[String]) -> PyResult<()> {
-    if charset.is_empty() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "Charset must be a non-empty string.",
-        ));
-    }
+/// Accepts either a plain Python `str` (zero per-character heap allocation) or
+/// a `list[str]` (full backward compatibility with existing callers/tests).
+#[derive(FromPyObject)]
+enum CharsetInput<'py> {
+    Str(Bound<'py, PyString>),
+    List(Vec<String>),
+}
 
-    Ok(())
+/// Borrowed per-character slices extracted from `CharsetInput`.
+enum CharsetSlices<'a> {
+    FromStr(Vec<&'a str>),
+    FromList(Vec<&'a str>),
+}
+
+impl<'a> CharsetSlices<'a> {
+    #[inline]
+    fn as_slice(&self) -> &[&'a str] {
+        match self {
+            CharsetSlices::FromStr(v) | CharsetSlices::FromList(v) => v.as_slice(),
+        }
+    }
+}
+
+fn extract_charset<'a>(
+    input: &'a CharsetInput<'a>,
+    str_backing: &'a mut Option<&'a str>,
+) -> PyResult<CharsetSlices<'a>> {
+    match input {
+        CharsetInput::Str(py_str) => {
+            let s = py_str.to_str()?;
+            if s.is_empty() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Charset must be a non-empty string.",
+                ));
+            }
+            *str_backing = Some(s);
+            let s_ref = str_backing.unwrap();
+            let mut slices = Vec::with_capacity(s_ref.len());
+            for (idx, ch) in s_ref.char_indices() {
+                slices.push(&s_ref[idx..idx + ch.len_utf8()]);
+            }
+            Ok(CharsetSlices::FromStr(slices))
+        }
+        CharsetInput::List(list) => {
+            if list.is_empty() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Charset must be a non-empty string.",
+                ));
+            }
+            let slices = list.iter().map(String::as_str).collect();
+            Ok(CharsetSlices::FromList(slices))
+        }
+    }
 }
 
 /// Build a 256-entry integer lookup table for pixel intensity -> charset index.
-///
-/// This replaces a floating-point multiply and conversion for every pixel.
-/// For the small charset sizes supported by Asciify, integer division gives
-/// the same floor mapping as `(value as f32 * scale) as usize`.
 #[inline]
 fn build_charset_lut(charset_len: usize) -> [usize; 256] {
     let max_idx = charset_len - 1;
@@ -90,23 +128,27 @@ fn build_charset_lut(charset_len: usize) -> [usize; 256] {
 }
 
 #[inline]
-fn max_charset_byte_len(charset: &[String]) -> usize {
-    charset.iter().map(String::len).max().unwrap_or(1)
+fn max_charset_byte_len(charset: &[&str]) -> usize {
+    charset.iter().map(|s| s.len()).max().unwrap_or(1)
 }
 
-/// Reserve enough room for the common case so the render buffer does not
-/// repeatedly grow while appending ANSI sequences.
+#[inline(always)]
+fn unpack_rgb<const BGR: bool>(c0: u8, c1: u8, c2: u8) -> (u8, u8, u8) {
+    if BGR {
+        (c2, c1, c0)
+    } else {
+        (c0, c1, c2)
+    }
+}
+
 #[inline]
 fn color_buffer_capacity(rows: usize, cols: usize, max_char_len: usize) -> usize {
-    // Prefix: "\x1b[38;2;" = 7 bytes
-    // RGB digits + two separators: at most 11 bytes
-    // "m" = 1 byte
-    // character + "." + "\x1b[0m" = max_char_len + 5 bytes
-    // Total per pixel: max_char_len + 24 bytes, plus row newlines.
+    // Worst-case per pixel: "\x1b[38;2;255;255;255m" (19 bytes) + char + "."
+    // plus "\x1b[0m\n" (5 bytes) once per row.
     rows.saturating_mul(
-        cols.saturating_mul(max_char_len.saturating_add(24)),
+        cols.saturating_mul(max_char_len.saturating_add(20))
+            .saturating_add(5),
     )
-    .saturating_add(rows)
 }
 
 #[inline]
@@ -133,11 +175,12 @@ fn fill_hd_buffer_capacity(rows: usize, cols: usize) -> usize {
     out_rows.saturating_mul(cols.saturating_mul(39).saturating_add(5))
 }
 
-/// Reuse the per-thread Rust output buffer, then copy the finished UTF-8
-/// string into one Python `str`.
+/// Reuse the per-thread Rust output buffer. When `write_stdout` is true, flush
+/// directly to `std::io::stdout()` without allocating a Python `str` copy.
 fn with_reused_output_buffer<'py, F>(
     py: Python<'py>,
     capacity: usize,
+    write_stdout: bool,
     render: F,
 ) -> PyResult<Py<PyString>>
 where
@@ -153,6 +196,19 @@ where
         }
 
         render(&mut output)?;
+
+        if write_stdout {
+            if !output.is_empty() {
+                let mut stdout = std::io::stdout().lock();
+                stdout
+                    .write_all(output.as_bytes())
+                    .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
+                stdout
+                    .flush()
+                    .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
+            }
+            return Ok(PyString::new(py, "").unbind());
+        }
 
         Ok(PyString::new(py, output.as_str()).unbind())
     })
@@ -202,6 +258,15 @@ fn push_rgb_params(output: &mut String, r: u8, g: u8, b: u8) {
 }
 
 #[inline(always)]
+fn push_rgb_commas(output: &mut String, r: u8, g: u8, b: u8) {
+    push_u8_decimal(output, r);
+    output.push(',');
+    push_u8_decimal(output, g);
+    output.push(',');
+    push_u8_decimal(output, b);
+}
+
+#[inline(always)]
 fn rgb_changed(a: (u8, u8, u8), b: (u8, u8, u8), threshold: u8) -> bool {
     a.0.abs_diff(b.0) > threshold
         || a.1.abs_diff(b.1) > threshold
@@ -209,23 +274,24 @@ fn rgb_changed(a: (u8, u8, u8), b: (u8, u8, u8), threshold: u8) -> bool {
 }
 
 #[inline(always)]
-fn render_color_pixel(
+fn push_color_pixel(
     output: &mut String,
-    r_val: u8,
-    g_val: u8,
-    b_val: u8,
-    charset: &[String],
+    rgb: (u8, u8, u8),
+    charset: &[&str],
     charset_lut: &[usize; 256],
+    prev_fg: &mut Option<(u8, u8, u8)>,
 ) {
-    let max_val = r_val.max(g_val).max(b_val);
+    let max_val = rgb.0.max(rgb.1).max(rgb.2);
     let safe_idx = charset_lut[max_val as usize];
 
-    output.push_str("\x1b[38;2;");
-    push_rgb_params(output, r_val, g_val, b_val);
-    output.push('m');
-    output.push_str(&charset[safe_idx]);
+    if *prev_fg != Some(rgb) {
+        output.push_str("\x1b[38;2;");
+        push_rgb_params(output, rgb.0, rgb.1, rgb.2);
+        output.push('m');
+        *prev_fg = Some(rgb);
+    }
+    output.push_str(charset[safe_idx]);
     output.push('.');
-    output.push_str("\x1b[0m");
 }
 
 #[inline(always)]
@@ -296,17 +362,15 @@ fn push_fill_hd_cell(
     output.push('▀');
 }
 
-/// Render a contiguous RGB/BGR array without ndarray index lookups.
-///
-/// NumPy arrays produced by PIL/OpenCV are normally C-contiguous. Keeping a
-/// strided fallback below preserves compatibility with arbitrary NumPy views.
-fn render_color_contiguous(
+/// Render a contiguous RGB/BGR array without ndarray index lookups,
+/// deduplicating adjacent foreground colors and resetting once per line.
+fn render_color_contiguous<const BGR: bool>(
     output: &mut String,
     data: &[u8],
     rows: usize,
     cols: usize,
     channels: usize,
-    charset: &[String],
+    charset: &[&str],
     charset_lut: &[usize; 256],
 ) {
     if cols == 0 {
@@ -319,21 +383,16 @@ fn render_color_contiguous(
     let row_len = cols * channels;
 
     for row in data.chunks_exact(row_len).take(rows) {
+        let mut prev_fg: Option<(u8, u8, u8)> = None;
         for pixel in row.chunks_exact(channels).take(cols) {
-            render_color_pixel(
-                output,
-                pixel[0],
-                pixel[1],
-                pixel[2],
-                charset,
-                charset_lut,
-            );
+            let rgb = unpack_rgb::<BGR>(pixel[0], pixel[1], pixel[2]);
+            push_color_pixel(output, rgb, charset, charset_lut, &mut prev_fg);
         }
-        output.push('\n');
+        output.push_str("\x1b[0m\n");
     }
 }
 
-fn render_fill_contiguous(
+fn render_fill_contiguous<const BGR: bool>(
     output: &mut String,
     data: &[u8],
     rows: usize,
@@ -352,13 +411,14 @@ fn render_fill_contiguous(
     for row in data.chunks_exact(row_len).take(rows) {
         let mut prev_bg: Option<(u8, u8, u8)> = None;
         for pixel in row.chunks_exact(channels).take(cols) {
-            push_fill_pixel(output, (pixel[0], pixel[1], pixel[2]), &mut prev_bg);
+            let rgb = unpack_rgb::<BGR>(pixel[0], pixel[1], pixel[2]);
+            push_fill_pixel(output, rgb, &mut prev_bg);
         }
         output.push_str("\x1b[0m\n");
     }
 }
 
-fn render_fill_hd_contiguous(
+fn render_fill_hd_contiguous<const BGR: bool>(
     output: &mut String,
     data: &[u8],
     rows: usize,
@@ -394,13 +454,9 @@ fn render_fill_hd_contiguous(
             .zip(bot_row.chunks_exact(channels))
             .take(cols)
         {
-            push_fill_hd_cell(
-                output,
-                (top_px[0], top_px[1], top_px[2]),
-                (bot_px[0], bot_px[1], bot_px[2]),
-                &mut prev_fg,
-                &mut prev_bg,
-            );
+            let top = unpack_rgb::<BGR>(top_px[0], top_px[1], top_px[2]);
+            let bot = unpack_rgb::<BGR>(bot_px[0], bot_px[1], bot_px[2]);
+            push_fill_hd_cell(output, top, bot, &mut prev_fg, &mut prev_bg);
         }
 
         output.push_str("\x1b[0m\n");
@@ -408,31 +464,21 @@ fn render_fill_hd_contiguous(
     }
 }
 
-/// Extract an RGB pixel at `(r, c)` from either a contiguous slice or strided array.
+/// Extract an RGB pixel at `(r, c)` from a strided array, applying optional BGR->RGB swap.
 #[inline(always)]
-fn read_rgb_packed(
+fn read_rgb_strided<const BGR: bool>(
     array: &numpy::ndarray::ArrayView3<u8>,
-    contiguous: Option<&[u8]>,
-    cols: usize,
-    channels: usize,
     r: usize,
     c: usize,
 ) -> (u8, u8, u8) {
-    if let Some(data) = contiguous {
-        if channels >= 3 {
-            let base = (r * cols + c) * channels;
-            return (data[base], data[base + 1], data[base + 2]);
-        }
-    }
-    (
-        *array.get([r, c, 0]).unwrap_or(&0),
-        *array.get([r, c, 1]).unwrap_or(&0),
-        *array.get([r, c, 2]).unwrap_or(&0),
-    )
+    let c0 = *array.get([r, c, 0]).unwrap_or(&0);
+    let c1 = *array.get([r, c, 1]).unwrap_or(&0);
+    let c2 = *array.get([r, c, 2]).unwrap_or(&0);
+    unpack_rgb::<BGR>(c0, c1, c2)
 }
 
-/// Copy an RGB frame into a tightly-packed 3-byte-per-pixel buffer.
-fn store_rgb_frame(
+/// Copy an RGB or BGR frame into a tightly-packed 3-byte-per-pixel RGB buffer.
+fn store_rgb_frame<const BGR: bool>(
     dest: &mut Vec<u8>,
     array: &numpy::ndarray::ArrayView3<u8>,
     contiguous: Option<&[u8]>,
@@ -446,26 +492,254 @@ fn store_rgb_frame(
         dest.reserve(needed - dest.capacity());
     }
     if let Some(data) = contiguous {
-        if channels == 3 {
+        if channels == 3 && !BGR {
             dest.extend_from_slice(&data[..needed]);
             return;
         }
-        if channels > 3 {
+        if channels >= 3 {
             for px in data.chunks_exact(channels).take(rows * cols) {
-                dest.push(px[0]);
-                dest.push(px[1]);
-                dest.push(px[2]);
+                let (rv, gv, bv) = unpack_rgb::<BGR>(px[0], px[1], px[2]);
+                dest.push(rv);
+                dest.push(gv);
+                dest.push(bv);
             }
             return;
         }
     }
     for r in 0..rows {
         for c in 0..cols {
-            let (rv, gv, bv) = read_rgb_packed(array, None, cols, channels, r, c);
+            let (rv, gv, bv) = read_rgb_strided::<BGR>(array, r, c);
             dest.push(rv);
             dest.push(gv);
             dest.push(bv);
         }
+    }
+}
+
+/// Fast contiguous 3-channel differential loop for `--fill`.
+fn diff_fill_contiguous<const BGR: bool>(
+    output: &mut String,
+    data: &[u8],
+    prev_rgb: &mut [u8],
+    rows: usize,
+    cols: usize,
+) {
+    let mut prev_bg: Option<(u8, u8, u8)> = None;
+    let mut cur_pos: Option<(usize, usize)> = None;
+    let mut any_changed = false;
+    let row_bytes = cols * 3;
+
+    for (r, (cur_row, old_row)) in data
+        .chunks_exact(row_bytes)
+        .zip(prev_rgb.chunks_exact_mut(row_bytes))
+        .take(rows)
+        .enumerate()
+    {
+        for (c, (cur_px, old_px)) in cur_row
+            .chunks_exact(3)
+            .zip(old_row.chunks_exact_mut(3))
+            .take(cols)
+            .enumerate()
+        {
+            let cur_rgb = unpack_rgb::<BGR>(cur_px[0], cur_px[1], cur_px[2]);
+            let old_rgb = (old_px[0], old_px[1], old_px[2]);
+
+            if !rgb_changed(cur_rgb, old_rgb, COLOR_DIFF_THRESHOLD) {
+                continue;
+            }
+
+            if !any_changed {
+                output.push_str(SYNC_START);
+                any_changed = true;
+            }
+
+            if cur_pos != Some((r, c)) {
+                push_cursor_pos(output, r + 1, c * 2 + 1);
+            }
+
+            push_fill_pixel(output, cur_rgb, &mut prev_bg);
+            cur_pos = Some((r, c + 1));
+
+            old_px[0] = cur_rgb.0;
+            old_px[1] = cur_rgb.1;
+            old_px[2] = cur_rgb.2;
+        }
+    }
+
+    if any_changed {
+        output.push_str("\x1b[0m");
+        output.push_str(SYNC_END);
+    }
+}
+
+/// Fast contiguous 3-channel differential loop for `--fill-hd`.
+fn diff_fill_hd_contiguous<const BGR: bool>(
+    output: &mut String,
+    data: &[u8],
+    prev_rgb: &mut [u8],
+    rows: usize,
+    cols: usize,
+) {
+    let mut prev_fg: Option<(u8, u8, u8)> = None;
+    let mut prev_bg: Option<(u8, u8, u8)> = None;
+    let mut cur_pos: Option<(usize, usize)> = None;
+    let mut any_changed = false;
+    let row_bytes = cols * 3;
+
+    let mut r = 0;
+    let mut out_r = 0;
+    while r < rows {
+        let top_start = r * row_bytes;
+        let cur_top_row = &data[top_start..top_start + row_bytes];
+        let has_bot = r + 1 < rows;
+
+        if has_bot {
+            let bot_start = (r + 1) * row_bytes;
+            let cur_bot_row = &data[bot_start..bot_start + row_bytes];
+            let (old_top_row, old_bot_row) =
+                prev_rgb[top_start..bot_start + row_bytes].split_at_mut(row_bytes);
+
+            for c in 0..cols {
+                let off = c * 3;
+                let top = unpack_rgb::<BGR>(
+                    cur_top_row[off],
+                    cur_top_row[off + 1],
+                    cur_top_row[off + 2],
+                );
+                let bot = unpack_rgb::<BGR>(
+                    cur_bot_row[off],
+                    cur_bot_row[off + 1],
+                    cur_bot_row[off + 2],
+                );
+                let old_top = (old_top_row[off], old_top_row[off + 1], old_top_row[off + 2]);
+                let old_bot = (old_bot_row[off], old_bot_row[off + 1], old_bot_row[off + 2]);
+
+                if !rgb_changed(top, old_top, COLOR_DIFF_THRESHOLD)
+                    && !rgb_changed(bot, old_bot, COLOR_DIFF_THRESHOLD)
+                {
+                    continue;
+                }
+
+                if !any_changed {
+                    output.push_str(SYNC_START);
+                    any_changed = true;
+                }
+
+                if cur_pos != Some((out_r, c)) {
+                    push_cursor_pos(output, out_r + 1, c + 1);
+                }
+
+                push_fill_hd_cell(output, top, bot, &mut prev_fg, &mut prev_bg);
+                cur_pos = Some((out_r, c + 1));
+
+                old_top_row[off] = top.0;
+                old_top_row[off + 1] = top.1;
+                old_top_row[off + 2] = top.2;
+                old_bot_row[off] = bot.0;
+                old_bot_row[off + 1] = bot.1;
+                old_bot_row[off + 2] = bot.2;
+            }
+        } else {
+            let old_top_row = &mut prev_rgb[top_start..top_start + row_bytes];
+            for c in 0..cols {
+                let off = c * 3;
+                let top = unpack_rgb::<BGR>(
+                    cur_top_row[off],
+                    cur_top_row[off + 1],
+                    cur_top_row[off + 2],
+                );
+                let old_top = (old_top_row[off], old_top_row[off + 1], old_top_row[off + 2]);
+
+                if !rgb_changed(top, old_top, COLOR_DIFF_THRESHOLD) {
+                    continue;
+                }
+
+                if !any_changed {
+                    output.push_str(SYNC_START);
+                    any_changed = true;
+                }
+
+                if cur_pos != Some((out_r, c)) {
+                    push_cursor_pos(output, out_r + 1, c + 1);
+                }
+
+                push_fill_hd_cell(output, top, top, &mut prev_fg, &mut prev_bg);
+                cur_pos = Some((out_r, c + 1));
+
+                old_top_row[off] = top.0;
+                old_top_row[off + 1] = top.1;
+                old_top_row[off + 2] = top.2;
+            }
+        }
+
+        r += 2;
+        out_r += 1;
+    }
+
+    if any_changed {
+        output.push_str("\x1b[0m");
+        output.push_str(SYNC_END);
+    }
+}
+
+/// Fast contiguous 3-channel differential loop for `--color`.
+fn diff_color_contiguous<const BGR: bool>(
+    output: &mut String,
+    data: &[u8],
+    prev_rgb: &mut [u8],
+    rows: usize,
+    cols: usize,
+    charset: &[&str],
+    charset_lut: &[usize; 256],
+) {
+    let mut prev_fg: Option<(u8, u8, u8)> = None;
+    let mut cur_pos: Option<(usize, usize)> = None;
+    let mut any_changed = false;
+    let row_bytes = cols * 3;
+
+    for (r, (cur_row, old_row)) in data
+        .chunks_exact(row_bytes)
+        .zip(prev_rgb.chunks_exact_mut(row_bytes))
+        .take(rows)
+        .enumerate()
+    {
+        for (c, (cur_px, old_px)) in cur_row
+            .chunks_exact(3)
+            .zip(old_row.chunks_exact_mut(3))
+            .take(cols)
+            .enumerate()
+        {
+            let cur_rgb = unpack_rgb::<BGR>(cur_px[0], cur_px[1], cur_px[2]);
+            let old_rgb = (old_px[0], old_px[1], old_px[2]);
+
+            let cur_idx = charset_lut[cur_rgb.0.max(cur_rgb.1).max(cur_rgb.2) as usize];
+            let old_idx = charset_lut[old_rgb.0.max(old_rgb.1).max(old_rgb.2) as usize];
+
+            if cur_idx == old_idx && !rgb_changed(cur_rgb, old_rgb, COLOR_DIFF_THRESHOLD) {
+                continue;
+            }
+
+            if !any_changed {
+                output.push_str(SYNC_START);
+                any_changed = true;
+            }
+
+            if cur_pos != Some((r, c)) {
+                push_cursor_pos(output, r + 1, c * 2 + 1);
+            }
+
+            push_color_pixel(output, cur_rgb, charset, charset_lut, &mut prev_fg);
+            cur_pos = Some((r, c + 1));
+
+            old_px[0] = cur_rgb.0;
+            old_px[1] = cur_rgb.1;
+            old_px[2] = cur_rgb.2;
+        }
+    }
+
+    if any_changed {
+        output.push_str("\x1b[0m");
+        output.push_str(SYNC_END);
     }
 }
 
@@ -474,16 +748,18 @@ fn store_rgb_frame(
 #[pyfunction]
 fn image_to_ascii_rs(
     img_array: PyReadonlyArray3<u8>,
-    charset: Vec<String>,
+    charset: CharsetInput<'_>,
 ) -> PyResult<Vec<Vec<(String, (u8, u8, u8))>>> {
-    validate_charset(&charset)?;
+    let mut backing = None;
+    let slices = extract_charset(&charset, &mut backing)?;
+    let chars = slices.as_slice();
 
     let array = img_array.as_array();
     let shape = array.shape();
     let rows = shape[0];
     let cols = shape[1];
     let channels = shape[2];
-    let lut = build_charset_lut(charset.len());
+    let lut = build_charset_lut(chars.len());
 
     let mut grid = Vec::with_capacity(rows);
 
@@ -501,10 +777,7 @@ fn image_to_ascii_rs(
                     let max_val = r_val.max(g_val).max(b_val);
                     let safe_idx = lut[max_val as usize];
 
-                    row_data.push((
-                        charset[safe_idx].clone(),
-                        (r_val, g_val, b_val),
-                    ));
+                    row_data.push((chars[safe_idx].to_owned(), (r_val, g_val, b_val)));
                 }
 
                 grid.push(row_data);
@@ -526,10 +799,7 @@ fn image_to_ascii_rs(
             let max_val = r_val.max(g_val).max(b_val);
             let safe_idx = lut[max_val as usize];
 
-            row_data.push((
-                charset[safe_idx].clone(),
-                (r_val, g_val, b_val),
-            ));
+            row_data.push((chars[safe_idx].to_owned(), (r_val, g_val, b_val)));
         }
 
         grid.push(row_data);
@@ -538,57 +808,87 @@ fn image_to_ascii_rs(
     Ok(grid)
 }
 
-/// Target B: Renders an entire frame directly to a single ANSI string.
+/// Target B: Renders an entire color frame directly to a single ANSI string
+/// with run-length foreground color deduplication and a single reset per line.
 #[pyfunction]
+#[pyo3(signature = (img_array, charset, bgr=false, sync_wrap=false, write_stdout=false))]
 fn render_frame_to_string(
     py: Python,
     img_array: PyReadonlyArray3<u8>,
-    charset: Vec<String>,
+    charset: CharsetInput<'_>,
+    bgr: bool,
+    sync_wrap: bool,
+    write_stdout: bool,
 ) -> PyResult<Py<PyString>> {
-    validate_charset(&charset)?;
+    let mut backing = None;
+    let slices = extract_charset(&charset, &mut backing)?;
+    let chars = slices.as_slice();
 
     let array = img_array.as_array();
     let shape = array.shape();
     let rows = shape[0];
     let cols = shape[1];
     let channels = shape[2];
-    let charset_lut = build_charset_lut(charset.len());
-    let capacity = color_buffer_capacity(rows, cols, max_charset_byte_len(&charset));
+    let charset_lut = build_charset_lut(chars.len());
+    let extra = if sync_wrap { 32 } else { 0 };
+    let capacity =
+        color_buffer_capacity(rows, cols, max_charset_byte_len(chars)).saturating_add(extra);
 
-    with_reused_output_buffer(py, capacity, |output| {
+    with_reused_output_buffer(py, capacity, write_stdout, |output| {
+        if sync_wrap {
+            output.push_str(SYNC_START);
+            output.push_str(CURSOR_HOME);
+        }
+
         if let Some(data) = array.as_slice() {
             if channels >= 3 {
-                render_color_contiguous(
-                    output,
-                    data,
-                    rows,
-                    cols,
-                    channels,
-                    &charset,
-                    &charset_lut,
-                );
+                if bgr {
+                    render_color_contiguous::<true>(
+                        output,
+                        data,
+                        rows,
+                        cols,
+                        channels,
+                        chars,
+                        &charset_lut,
+                    );
+                } else {
+                    render_color_contiguous::<false>(
+                        output,
+                        data,
+                        rows,
+                        cols,
+                        channels,
+                        chars,
+                        &charset_lut,
+                    );
+                }
+                if sync_wrap {
+                    output.push_str(SYNC_END);
+                }
                 return Ok(());
             }
         }
 
-        // Compatibility path for non-contiguous arrays or arrays with fewer
-        // than three channels. Keep the previous zero-fallback semantics.
         for r in 0..rows {
+            let mut prev_fg: Option<(u8, u8, u8)> = None;
             for c in 0..cols {
-                let r_val = *array.get([r, c, 0]).unwrap_or(&0);
-                let g_val = *array.get([r, c, 1]).unwrap_or(&0);
-                let b_val = *array.get([r, c, 2]).unwrap_or(&0);
-
-                render_color_pixel(
-                    output,
-                    r_val,
-                    g_val,
-                    b_val,
-                    &charset,
-                    &charset_lut,
-                );
+                let rgb = if bgr {
+                    read_rgb_strided::<true>(&array, r, c)
+                } else {
+                    read_rgb_strided::<false>(&array, r, c)
+                };
+                push_color_pixel(output, rgb, chars, &charset_lut, &mut prev_fg);
             }
-            output.push('\n');
+            if cols > 0 {
+                output.push_str("\x1b[0m\n");
+            } else {
+                output.push('\n');
+            }
+        }
+
+        if sync_wrap {
+            output.push_str(SYNC_END);
         }
 
         Ok(())
@@ -602,7 +902,7 @@ fn render_grayscale_contiguous(
     rows: usize,
     cols: usize,
     channels: usize,
-    charset: &[String],
+    charset: &[&str],
     charset_lut: &[usize; 256],
 ) {
     if cols == 0 {
@@ -618,7 +918,7 @@ fn render_grayscale_contiguous(
         for pixel in row.chunks_exact(channels).take(cols) {
             let max_val = pixel[0].max(pixel[1]).max(pixel[2]);
             let safe_idx = charset_lut[max_val as usize];
-            output.push_str(&charset[safe_idx]);
+            output.push_str(charset[safe_idx]);
             output.push(' ');
         }
         output.push('\n');
@@ -626,27 +926,35 @@ fn render_grayscale_contiguous(
 }
 
 /// Target C: Renders a grayscale frame directly to a single ASCII string.
-///
-/// Grayscale conversion uses the maximum of the first three channels, which
-/// matches the Python converter and is invariant to RGB/BGR channel order.
 #[pyfunction]
+#[pyo3(signature = (img_array, charset, sync_wrap=false, write_stdout=false))]
 fn render_grayscale_to_string(
     py: Python,
     img_array: PyReadonlyArray3<u8>,
-    charset: Vec<String>,
+    charset: CharsetInput<'_>,
+    sync_wrap: bool,
+    write_stdout: bool,
 ) -> PyResult<Py<PyString>> {
-    validate_charset(&charset)?;
+    let mut backing = None;
+    let slices = extract_charset(&charset, &mut backing)?;
+    let chars = slices.as_slice();
 
     let array = img_array.as_array();
     let shape = array.shape();
     let rows = shape[0];
     let cols = shape[1];
     let channels = shape[2];
-    let charset_lut = build_charset_lut(charset.len());
+    let charset_lut = build_charset_lut(chars.len());
+    let extra = if sync_wrap { 32 } else { 0 };
     let capacity =
-        grayscale_buffer_capacity(rows, cols, max_charset_byte_len(&charset));
+        grayscale_buffer_capacity(rows, cols, max_charset_byte_len(chars)).saturating_add(extra);
 
-    with_reused_output_buffer(py, capacity, |output| {
+    with_reused_output_buffer(py, capacity, write_stdout, |output| {
+        if sync_wrap {
+            output.push_str(SYNC_START);
+            output.push_str(CURSOR_HOME);
+        }
+
         if let Some(data) = array.as_slice() {
             if channels >= 3 {
                 render_grayscale_contiguous(
@@ -655,15 +963,16 @@ fn render_grayscale_to_string(
                     rows,
                     cols,
                     channels,
-                    &charset,
+                    chars,
                     &charset_lut,
                 );
+                if sync_wrap {
+                    output.push_str(SYNC_END);
+                }
                 return Ok(());
             }
         }
 
-        // Compatibility path for non-contiguous arrays or arrays with fewer
-        // than three channels. Keep the previous zero-fallback semantics.
         for r in 0..rows {
             for c in 0..cols {
                 let c0 = *array.get([r, c, 0]).unwrap_or(&0);
@@ -672,35 +981,54 @@ fn render_grayscale_to_string(
 
                 let max_val = c0.max(c1).max(c2);
                 let safe_idx = charset_lut[max_val as usize];
-                output.push_str(&charset[safe_idx]);
+                output.push_str(chars[safe_idx]);
                 output.push(' ');
             }
             output.push('\n');
+        }
+
+        if sync_wrap {
+            output.push_str(SYNC_END);
         }
 
         Ok(())
     })
 }
 
-/// Target D: Renders a solid full-fill frame using 24-bit background ANSI codes
-/// (`\x1b[48;2;R;G;Bm  `) with run-length color deduplication and a single reset
-/// per line, leaving zero transparent space.
+/// Target D: Renders a solid full-fill frame using 24-bit background ANSI codes.
 #[pyfunction]
+#[pyo3(signature = (img_array, bgr=false, sync_wrap=false, write_stdout=false))]
 fn render_fill_to_string(
     py: Python,
     img_array: PyReadonlyArray3<u8>,
+    bgr: bool,
+    sync_wrap: bool,
+    write_stdout: bool,
 ) -> PyResult<Py<PyString>> {
     let array = img_array.as_array();
     let shape = array.shape();
     let rows = shape[0];
     let cols = shape[1];
     let channels = shape[2];
-    let capacity = fill_buffer_capacity(rows, cols);
+    let extra = if sync_wrap { 32 } else { 0 };
+    let capacity = fill_buffer_capacity(rows, cols).saturating_add(extra);
 
-    with_reused_output_buffer(py, capacity, |output| {
+    with_reused_output_buffer(py, capacity, write_stdout, |output| {
+        if sync_wrap {
+            output.push_str(SYNC_START);
+            output.push_str(CURSOR_HOME);
+        }
+
         if let Some(data) = array.as_slice() {
             if channels >= 3 {
-                render_fill_contiguous(output, data, rows, cols, channels);
+                if bgr {
+                    render_fill_contiguous::<true>(output, data, rows, cols, channels);
+                } else {
+                    render_fill_contiguous::<false>(output, data, rows, cols, channels);
+                }
+                if sync_wrap {
+                    output.push_str(SYNC_END);
+                }
                 return Ok(());
             }
         }
@@ -708,10 +1036,12 @@ fn render_fill_to_string(
         for r in 0..rows {
             let mut prev_bg: Option<(u8, u8, u8)> = None;
             for c in 0..cols {
-                let r_val = *array.get([r, c, 0]).unwrap_or(&0);
-                let g_val = *array.get([r, c, 1]).unwrap_or(&0);
-                let b_val = *array.get([r, c, 2]).unwrap_or(&0);
-                push_fill_pixel(output, (r_val, g_val, b_val), &mut prev_bg);
+                let rgb = if bgr {
+                    read_rgb_strided::<true>(&array, r, c)
+                } else {
+                    read_rgb_strided::<false>(&array, r, c)
+                };
+                push_fill_pixel(output, rgb, &mut prev_bg);
             }
             if cols > 0 {
                 output.push_str("\x1b[0m\n");
@@ -720,30 +1050,48 @@ fn render_fill_to_string(
             }
         }
 
+        if sync_wrap {
+            output.push_str(SYNC_END);
+        }
+
         Ok(())
     })
 }
 
-/// Target E: Renders a high-density full-fill frame using Unicode upper
-/// half-blocks (`▀`) where foreground is the top pixel and background is the
-/// bottom pixel, doubling vertical and horizontal terminal density with zero
-/// transparent space.
+/// Target E: Renders a high-density full-fill frame using Unicode upper half-blocks (`▀`).
 #[pyfunction]
+#[pyo3(signature = (img_array, bgr=false, sync_wrap=false, write_stdout=false))]
 fn render_fill_hd_to_string(
     py: Python,
     img_array: PyReadonlyArray3<u8>,
+    bgr: bool,
+    sync_wrap: bool,
+    write_stdout: bool,
 ) -> PyResult<Py<PyString>> {
     let array = img_array.as_array();
     let shape = array.shape();
     let rows = shape[0];
     let cols = shape[1];
     let channels = shape[2];
-    let capacity = fill_hd_buffer_capacity(rows, cols);
+    let extra = if sync_wrap { 32 } else { 0 };
+    let capacity = fill_hd_buffer_capacity(rows, cols).saturating_add(extra);
 
-    with_reused_output_buffer(py, capacity, |output| {
+    with_reused_output_buffer(py, capacity, write_stdout, |output| {
+        if sync_wrap {
+            output.push_str(SYNC_START);
+            output.push_str(CURSOR_HOME);
+        }
+
         if let Some(data) = array.as_slice() {
             if channels >= 3 {
-                render_fill_hd_contiguous(output, data, rows, cols, channels);
+                if bgr {
+                    render_fill_hd_contiguous::<true>(output, data, rows, cols, channels);
+                } else {
+                    render_fill_hd_contiguous::<false>(output, data, rows, cols, channels);
+                }
+                if sync_wrap {
+                    output.push_str(SYNC_END);
+                }
                 return Ok(());
             }
         }
@@ -755,16 +1103,17 @@ fn render_fill_hd_to_string(
             let mut prev_bg: Option<(u8, u8, u8)> = None;
 
             for c in 0..cols {
-                let top = (
-                    *array.get([r, c, 0]).unwrap_or(&0),
-                    *array.get([r, c, 1]).unwrap_or(&0),
-                    *array.get([r, c, 2]).unwrap_or(&0),
-                );
-                let bot = (
-                    *array.get([bot_r, c, 0]).unwrap_or(&0),
-                    *array.get([bot_r, c, 1]).unwrap_or(&0),
-                    *array.get([bot_r, c, 2]).unwrap_or(&0),
-                );
+                let (top, bot) = if bgr {
+                    (
+                        read_rgb_strided::<true>(&array, r, c),
+                        read_rgb_strided::<true>(&array, bot_r, c),
+                    )
+                } else {
+                    (
+                        read_rgb_strided::<false>(&array, r, c),
+                        read_rgb_strided::<false>(&array, bot_r, c),
+                    )
+                };
                 push_fill_hd_cell(output, top, bot, &mut prev_fg, &mut prev_bg);
             }
 
@@ -774,6 +1123,10 @@ fn render_fill_hd_to_string(
                 output.push('\n');
             }
             r += 2;
+        }
+
+        if sync_wrap {
+            output.push_str(SYNC_END);
         }
 
         Ok(())
@@ -795,9 +1148,12 @@ fn reset_diff_state() {
 /// on the first frame (or dimension change), and only changed pixel runs on
 /// subsequent frames. Returns `""` when no pixels changed beyond the threshold.
 #[pyfunction]
+#[pyo3(signature = (img_array, bgr=false, write_stdout=false))]
 fn render_fill_diff_to_string(
     py: Python,
     img_array: PyReadonlyArray3<u8>,
+    bgr: bool,
+    write_stdout: bool,
 ) -> PyResult<Py<PyString>> {
     let array = img_array.as_array();
     let shape = array.shape();
@@ -807,7 +1163,7 @@ fn render_fill_diff_to_string(
     let contiguous = array.as_slice();
     let capacity = fill_buffer_capacity(rows, cols).saturating_add(32);
 
-    with_reused_output_buffer(py, capacity, |output| {
+    with_reused_output_buffer(py, capacity, write_stdout, |output| {
         PREV_FRAME_STATE.with(|state_cell| {
             let mut state = state_cell.borrow_mut();
             let need_full =
@@ -815,15 +1171,23 @@ fn render_fill_diff_to_string(
 
             if need_full {
                 output.push_str(SYNC_START);
-                output.push_str("\x1b[H");
+                output.push_str(CURSOR_HOME);
                 if let Some(data) = contiguous {
                     if channels >= 3 {
-                        render_fill_contiguous(output, data, rows, cols, channels);
+                        if bgr {
+                            render_fill_contiguous::<true>(output, data, rows, cols, channels);
+                        } else {
+                            render_fill_contiguous::<false>(output, data, rows, cols, channels);
+                        }
                     } else {
                         for r in 0..rows {
                             let mut prev_bg = None;
                             for c in 0..cols {
-                                let rgb = read_rgb_packed(&array, None, cols, channels, r, c);
+                                let rgb = if bgr {
+                                    read_rgb_strided::<true>(&array, r, c)
+                                } else {
+                                    read_rgb_strided::<false>(&array, r, c)
+                                };
                                 push_fill_pixel(output, rgb, &mut prev_bg);
                             }
                             if cols > 0 {
@@ -837,7 +1201,11 @@ fn render_fill_diff_to_string(
                     for r in 0..rows {
                         let mut prev_bg = None;
                         for c in 0..cols {
-                            let rgb = read_rgb_packed(&array, None, cols, channels, r, c);
+                            let rgb = if bgr {
+                                read_rgb_strided::<true>(&array, r, c)
+                            } else {
+                                read_rgb_strided::<false>(&array, r, c)
+                            };
                             push_fill_pixel(output, rgb, &mut prev_bg);
                         }
                         if cols > 0 {
@@ -850,17 +1218,38 @@ fn render_fill_diff_to_string(
                 output.push_str(SYNC_END);
                 state.rows = rows;
                 state.cols = cols;
-                store_rgb_frame(&mut state.rgb, &array, contiguous, rows, cols, channels);
+                if bgr {
+                    store_rgb_frame::<true>(&mut state.rgb, &array, contiguous, rows, cols, channels);
+                } else {
+                    store_rgb_frame::<false>(&mut state.rgb, &array, contiguous, rows, cols, channels);
+                }
                 return;
             }
 
+            // Fast contiguous 3-channel path: hoisted outside pixel loops.
+            if let Some(data) = contiguous {
+                if channels == 3 {
+                    if bgr {
+                        diff_fill_contiguous::<true>(output, data, &mut state.rgb, rows, cols);
+                    } else {
+                        diff_fill_contiguous::<false>(output, data, &mut state.rgb, rows, cols);
+                    }
+                    return;
+                }
+            }
+
+            // Strided / non-3-channel compatibility fallback.
             let mut prev_bg: Option<(u8, u8, u8)> = None;
             let mut cur_pos: Option<(usize, usize)> = None;
             let mut any_changed = false;
 
             for r in 0..rows {
                 for c in 0..cols {
-                    let cur_rgb = read_rgb_packed(&array, contiguous, cols, channels, r, c);
+                    let cur_rgb = if bgr {
+                        read_rgb_strided::<true>(&array, r, c)
+                    } else {
+                        read_rgb_strided::<false>(&array, r, c)
+                    };
                     let prev_idx = (r * cols + c) * 3;
                     let old_rgb = (
                         state.rgb[prev_idx],
@@ -904,9 +1293,12 @@ fn render_fill_diff_to_string(
 /// half-block frame on the first frame (or dimension change), and only changed
 /// `(top, bottom)` cell pairs on subsequent frames. Returns `""` when unchanged.
 #[pyfunction]
+#[pyo3(signature = (img_array, bgr=false, write_stdout=false))]
 fn render_fill_hd_diff_to_string(
     py: Python,
     img_array: PyReadonlyArray3<u8>,
+    bgr: bool,
+    write_stdout: bool,
 ) -> PyResult<Py<PyString>> {
     let array = img_array.as_array();
     let shape = array.shape();
@@ -916,7 +1308,7 @@ fn render_fill_hd_diff_to_string(
     let contiguous = array.as_slice();
     let capacity = fill_hd_buffer_capacity(rows, cols).saturating_add(32);
 
-    with_reused_output_buffer(py, capacity, |output| {
+    with_reused_output_buffer(py, capacity, write_stdout, |output| {
         PREV_FRAME_STATE.with(|state_cell| {
             let mut state = state_cell.borrow_mut();
             let need_full =
@@ -924,10 +1316,14 @@ fn render_fill_hd_diff_to_string(
 
             if need_full {
                 output.push_str(SYNC_START);
-                output.push_str("\x1b[H");
+                output.push_str(CURSOR_HOME);
                 if let Some(data) = contiguous {
                     if channels >= 3 {
-                        render_fill_hd_contiguous(output, data, rows, cols, channels);
+                        if bgr {
+                            render_fill_hd_contiguous::<true>(output, data, rows, cols, channels);
+                        } else {
+                            render_fill_hd_contiguous::<false>(output, data, rows, cols, channels);
+                        }
                     } else {
                         let mut r = 0;
                         while r < rows {
@@ -935,8 +1331,17 @@ fn render_fill_hd_diff_to_string(
                             let mut prev_fg = None;
                             let mut prev_bg = None;
                             for c in 0..cols {
-                                let top = read_rgb_packed(&array, None, cols, channels, r, c);
-                                let bot = read_rgb_packed(&array, None, cols, channels, bot_r, c);
+                                let (top, bot) = if bgr {
+                                    (
+                                        read_rgb_strided::<true>(&array, r, c),
+                                        read_rgb_strided::<true>(&array, bot_r, c),
+                                    )
+                                } else {
+                                    (
+                                        read_rgb_strided::<false>(&array, r, c),
+                                        read_rgb_strided::<false>(&array, bot_r, c),
+                                    )
+                                };
                                 push_fill_hd_cell(output, top, bot, &mut prev_fg, &mut prev_bg);
                             }
                             if cols > 0 {
@@ -954,8 +1359,17 @@ fn render_fill_hd_diff_to_string(
                         let mut prev_fg = None;
                         let mut prev_bg = None;
                         for c in 0..cols {
-                            let top = read_rgb_packed(&array, None, cols, channels, r, c);
-                            let bot = read_rgb_packed(&array, None, cols, channels, bot_r, c);
+                            let (top, bot) = if bgr {
+                                (
+                                    read_rgb_strided::<true>(&array, r, c),
+                                    read_rgb_strided::<true>(&array, bot_r, c),
+                                )
+                            } else {
+                                (
+                                    read_rgb_strided::<false>(&array, r, c),
+                                    read_rgb_strided::<false>(&array, bot_r, c),
+                                )
+                            };
                             push_fill_hd_cell(output, top, bot, &mut prev_fg, &mut prev_bg);
                         }
                         if cols > 0 {
@@ -969,10 +1383,27 @@ fn render_fill_hd_diff_to_string(
                 output.push_str(SYNC_END);
                 state.rows = rows;
                 state.cols = cols;
-                store_rgb_frame(&mut state.rgb, &array, contiguous, rows, cols, channels);
+                if bgr {
+                    store_rgb_frame::<true>(&mut state.rgb, &array, contiguous, rows, cols, channels);
+                } else {
+                    store_rgb_frame::<false>(&mut state.rgb, &array, contiguous, rows, cols, channels);
+                }
                 return;
             }
 
+            // Fast contiguous 3-channel path: hoisted outside pixel loops.
+            if let Some(data) = contiguous {
+                if channels == 3 {
+                    if bgr {
+                        diff_fill_hd_contiguous::<true>(output, data, &mut state.rgb, rows, cols);
+                    } else {
+                        diff_fill_hd_contiguous::<false>(output, data, &mut state.rgb, rows, cols);
+                    }
+                    return;
+                }
+            }
+
+            // Strided / non-3-channel compatibility fallback.
             let mut prev_fg: Option<(u8, u8, u8)> = None;
             let mut prev_bg: Option<(u8, u8, u8)> = None;
             let mut cur_pos: Option<(usize, usize)> = None;
@@ -983,8 +1414,17 @@ fn render_fill_hd_diff_to_string(
             while r < rows {
                 let bot_r = if r + 1 < rows { r + 1 } else { r };
                 for c in 0..cols {
-                    let top = read_rgb_packed(&array, contiguous, cols, channels, r, c);
-                    let bot = read_rgb_packed(&array, contiguous, cols, channels, bot_r, c);
+                    let (top, bot) = if bgr {
+                        (
+                            read_rgb_strided::<true>(&array, r, c),
+                            read_rgb_strided::<true>(&array, bot_r, c),
+                        )
+                    } else {
+                        (
+                            read_rgb_strided::<false>(&array, r, c),
+                            read_rgb_strided::<false>(&array, bot_r, c),
+                        )
+                    };
 
                     let top_idx = (r * cols + c) * 3;
                     let bot_idx = (bot_r * cols + c) * 3;
@@ -1038,6 +1478,291 @@ fn render_fill_hd_diff_to_string(
     })
 }
 
+/// Differential video renderer for `--color`: emits a complete synchronized
+/// color ASCII frame on the first frame (or dimension change), and only changed
+/// pixel runs on subsequent frames. Returns `""` when unchanged.
+#[pyfunction]
+#[pyo3(signature = (img_array, charset, bgr=false, write_stdout=false))]
+fn render_color_diff_to_string(
+    py: Python,
+    img_array: PyReadonlyArray3<u8>,
+    charset: CharsetInput<'_>,
+    bgr: bool,
+    write_stdout: bool,
+) -> PyResult<Py<PyString>> {
+    let mut backing = None;
+    let slices = extract_charset(&charset, &mut backing)?;
+    let chars = slices.as_slice();
+
+    let array = img_array.as_array();
+    let shape = array.shape();
+    let rows = shape[0];
+    let cols = shape[1];
+    let channels = shape[2];
+    let contiguous = array.as_slice();
+    let charset_lut = build_charset_lut(chars.len());
+    let capacity =
+        color_buffer_capacity(rows, cols, max_charset_byte_len(chars)).saturating_add(32);
+
+    with_reused_output_buffer(py, capacity, write_stdout, |output| {
+        PREV_FRAME_STATE.with(|state_cell| {
+            let mut state = state_cell.borrow_mut();
+            let need_full =
+                state.rows != rows || state.cols != cols || state.rgb.len() != rows * cols * 3;
+
+            if need_full {
+                output.push_str(SYNC_START);
+                output.push_str(CURSOR_HOME);
+                if let Some(data) = contiguous {
+                    if channels >= 3 {
+                        if bgr {
+                            render_color_contiguous::<true>(
+                                output,
+                                data,
+                                rows,
+                                cols,
+                                channels,
+                                chars,
+                                &charset_lut,
+                            );
+                        } else {
+                            render_color_contiguous::<false>(
+                                output,
+                                data,
+                                rows,
+                                cols,
+                                channels,
+                                chars,
+                                &charset_lut,
+                            );
+                        }
+                    } else {
+                        for r in 0..rows {
+                            let mut prev_fg = None;
+                            for c in 0..cols {
+                                let rgb = if bgr {
+                                    read_rgb_strided::<true>(&array, r, c)
+                                } else {
+                                    read_rgb_strided::<false>(&array, r, c)
+                                };
+                                push_color_pixel(output, rgb, chars, &charset_lut, &mut prev_fg);
+                            }
+                            if cols > 0 {
+                                output.push_str("\x1b[0m\n");
+                            } else {
+                                output.push('\n');
+                            }
+                        }
+                    }
+                } else {
+                    for r in 0..rows {
+                        let mut prev_fg = None;
+                        for c in 0..cols {
+                            let rgb = if bgr {
+                                read_rgb_strided::<true>(&array, r, c)
+                            } else {
+                                read_rgb_strided::<false>(&array, r, c)
+                            };
+                            push_color_pixel(output, rgb, chars, &charset_lut, &mut prev_fg);
+                        }
+                        if cols > 0 {
+                            output.push_str("\x1b[0m\n");
+                        } else {
+                            output.push('\n');
+                        }
+                    }
+                }
+                output.push_str(SYNC_END);
+                state.rows = rows;
+                state.cols = cols;
+                if bgr {
+                    store_rgb_frame::<true>(&mut state.rgb, &array, contiguous, rows, cols, channels);
+                } else {
+                    store_rgb_frame::<false>(&mut state.rgb, &array, contiguous, rows, cols, channels);
+                }
+                return;
+            }
+
+            if let Some(data) = contiguous {
+                if channels == 3 {
+                    if bgr {
+                        diff_color_contiguous::<true>(
+                            output,
+                            data,
+                            &mut state.rgb,
+                            rows,
+                            cols,
+                            chars,
+                            &charset_lut,
+                        );
+                    } else {
+                        diff_color_contiguous::<false>(
+                            output,
+                            data,
+                            &mut state.rgb,
+                            rows,
+                            cols,
+                            chars,
+                            &charset_lut,
+                        );
+                    }
+                    return;
+                }
+            }
+
+            let mut prev_fg: Option<(u8, u8, u8)> = None;
+            let mut cur_pos: Option<(usize, usize)> = None;
+            let mut any_changed = false;
+
+            for r in 0..rows {
+                for c in 0..cols {
+                    let cur_rgb = if bgr {
+                        read_rgb_strided::<true>(&array, r, c)
+                    } else {
+                        read_rgb_strided::<false>(&array, r, c)
+                    };
+                    let prev_idx = (r * cols + c) * 3;
+                    let old_rgb = (
+                        state.rgb[prev_idx],
+                        state.rgb[prev_idx + 1],
+                        state.rgb[prev_idx + 2],
+                    );
+
+                    let cur_idx = charset_lut[cur_rgb.0.max(cur_rgb.1).max(cur_rgb.2) as usize];
+                    let old_idx = charset_lut[old_rgb.0.max(old_rgb.1).max(old_rgb.2) as usize];
+
+                    if cur_idx == old_idx && !rgb_changed(cur_rgb, old_rgb, COLOR_DIFF_THRESHOLD) {
+                        continue;
+                    }
+
+                    if !any_changed {
+                        output.push_str(SYNC_START);
+                        any_changed = true;
+                    }
+
+                    if cur_pos != Some((r, c)) {
+                        push_cursor_pos(output, r + 1, c * 2 + 1);
+                    }
+
+                    push_color_pixel(output, cur_rgb, chars, &charset_lut, &mut prev_fg);
+                    cur_pos = Some((r, c + 1));
+
+                    state.rgb[prev_idx] = cur_rgb.0;
+                    state.rgb[prev_idx + 1] = cur_rgb.1;
+                    state.rgb[prev_idx + 2] = cur_rgb.2;
+                }
+            }
+
+            if any_changed {
+                output.push_str("\x1b[0m");
+                output.push_str(SYNC_END);
+            }
+        });
+
+        Ok(())
+    })
+}
+
+/// Target F: Run-length-encoded HTML generator for `--fill` and `--fill-hd`.
+#[pyfunction]
+#[pyo3(signature = (img_array, hd=false))]
+fn render_fill_html_to_string(
+    py: Python,
+    img_array: PyReadonlyArray3<u8>,
+    hd: bool,
+) -> PyResult<Py<PyString>> {
+    let array = img_array.as_array();
+    let shape = array.shape();
+    let rows = shape[0];
+    let cols = shape[1];
+    let channels = shape[2];
+    let contiguous = array.as_slice();
+
+    let est_rows = if hd { rows.div_ceil(2) } else { rows };
+    let capacity = est_rows.saturating_mul(cols.saturating_mul(48).saturating_add(16)) + 256;
+
+    with_reused_output_buffer(py, capacity, false, |output| {
+        output.push_str("<!DOCTYPE html>\n");
+        output.push_str("<html><head><meta charset=\"utf-8\"><style>\n");
+        output.push_str("body { background-color: #000; color: #fff; font-family: monospace; white-space: pre; line-height: 1.0; margin: 0; }\n");
+        output.push_str("</style></head><body>\n");
+
+        let read_px = |r: usize, c: usize| -> (u8, u8, u8) {
+            if let Some(data) = contiguous {
+                if channels >= 3 {
+                    let base = (r * cols + c) * channels;
+                    return (data[base], data[base + 1], data[base + 2]);
+                }
+            }
+            read_rgb_strided::<false>(&array, r, c)
+        };
+
+        if !hd {
+            for r in 0..rows {
+                let mut c = 0;
+                while c < cols {
+                    let rgb = read_px(r, c);
+                    let mut run = 1;
+                    while c + run < cols && read_px(r, c + run) == rgb {
+                        run += 1;
+                    }
+                    output.push_str("<span style=\"background-color: rgb(");
+                    push_rgb_commas(output, rgb.0, rgb.1, rgb.2);
+                    output.push_str(")\">");
+                    for _ in 0..run {
+                        output.push_str("  ");
+                    }
+                    output.push_str("</span>");
+                    c += run;
+                }
+                output.push('\n');
+            }
+        } else {
+            let mut r = 0;
+            while r < rows {
+                let bot_r = if r + 1 < rows { r + 1 } else { r };
+                let mut c = 0;
+                while c < cols {
+                    let top = read_px(r, c);
+                    let bot = read_px(bot_r, c);
+                    let mut run = 1;
+                    while c + run < cols
+                        && read_px(r, c + run) == top
+                        && read_px(bot_r, c + run) == bot
+                    {
+                        run += 1;
+                    }
+                    if top == bot {
+                        output.push_str("<span style=\"background-color: rgb(");
+                        push_rgb_commas(output, top.0, top.1, top.2);
+                        output.push_str(")\">");
+                        for _ in 0..run {
+                            output.push(' ');
+                        }
+                        output.push_str("</span>");
+                    } else {
+                        output.push_str("<span style=\"color: rgb(");
+                        push_rgb_commas(output, top.0, top.1, top.2);
+                        output.push_str("); background-color: rgb(");
+                        push_rgb_commas(output, bot.0, bot.1, bot.2);
+                        output.push_str(")\">");
+                        for _ in 0..run {
+                            output.push('▀');
+                        }
+                        output.push_str("</span>");
+                    }
+                    c += run;
+                }
+                output.push('\n');
+                r += 2;
+            }
+        }
+
+        output.push_str("</body></html>");
+        Ok(())
+    })
+}
+
 #[pymodule]
 fn ascii_art_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(image_to_ascii_rs, m)?)?;
@@ -1047,6 +1772,8 @@ fn ascii_art_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(render_fill_hd_to_string, m)?)?;
     m.add_function(wrap_pyfunction!(render_fill_diff_to_string, m)?)?;
     m.add_function(wrap_pyfunction!(render_fill_hd_diff_to_string, m)?)?;
+    m.add_function(wrap_pyfunction!(render_color_diff_to_string, m)?)?;
+    m.add_function(wrap_pyfunction!(render_fill_html_to_string, m)?)?;
     m.add_function(wrap_pyfunction!(reset_diff_state, m)?)?;
     Ok(())
 }

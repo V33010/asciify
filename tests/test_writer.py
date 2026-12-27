@@ -174,3 +174,28 @@ def test_generate_fill_html_hd_packs_two_rows_and_handles_odd_height():
     assert '<span style="color: rgb(1,2,3); background-color: rgb(4,5,6)">▀</span>' in result
     assert '<span style="background-color: rgb(5,5,5)"> </span>' in result
     assert '<span style="background-color: rgb(7,8,9)">  </span>' in result
+
+
+def test_generate_fill_html_rust_matches_python_fallback(monkeypatch):
+    import numpy as np
+
+    pytest.importorskip("ascii_art.ascii_art_rs", reason="Rust extension not built")
+
+    arr = np.array(
+        [
+            [[1, 2, 3], [1, 2, 3], [5, 5, 5]],
+            [[4, 5, 6], [4, 5, 6], [5, 5, 5]],
+            [[7, 8, 9], [7, 8, 9], [10, 11, 12]],
+        ],
+        dtype=np.uint8,
+    )
+
+    rust_fill = writer.generate_fill_html(arr, hd=False)
+    rust_hd = writer.generate_fill_html(arr, hd=True)
+
+    monkeypatch.setattr(writer, "render_fill_html_to_string", None)
+    py_fill = writer.generate_fill_html(arr, hd=False)
+    py_hd = writer.generate_fill_html(arr, hd=True)
+
+    assert rust_fill == py_fill
+    assert rust_hd == py_hd

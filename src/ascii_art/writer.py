@@ -7,6 +7,11 @@ from pathlib import Path
 
 import numpy as np
 
+try:
+    from .ascii_art_rs import render_fill_html_to_string
+except ImportError:
+    render_fill_html_to_string = None
+
 
 def clean_filename(name):
     """Sanitizes a string to be safe for filenames."""
@@ -46,6 +51,13 @@ def generate_html(ascii_grid):
 def generate_fill_html(rgb_array, hd=False):
     """Generates a zero-whitespace full-fill HTML document from an RGB image array."""
     arr = np.asarray(rgb_array)
+    if (
+        render_fill_html_to_string is not None
+        and arr.ndim == 3
+        and arr.dtype == np.uint8
+    ):
+        return render_fill_html_to_string(arr, hd=hd)
+
     rows, cols = arr.shape[:2]
 
     lines = [
